@@ -5,6 +5,7 @@ import {
   CaseSensitiveIcon,
   CircleDotIcon,
   HashIcon,
+  MessageCircleQuestionMarkIcon,
   SignatureIcon,
   SquareCheckIcon,
   SquareChevronDownIcon,
@@ -20,6 +21,7 @@ import {
   type Dispatch,
   type PointerEvent as ReactPointerEvent,
   type MutableRefObject,
+  type RefObject,
   type MouseEvent,
   type SetStateAction,
 } from "react";
@@ -35,6 +37,19 @@ import {
   optionsTextToShow,
   parseOptionLines,
 } from "@/lib/field-choices";
+import { getInitials } from "@/lib/initials";
+import {
+  releaseStaleFocusForCanvas,
+  shouldDeleteSelectedFieldOnKeydown,
+} from "@/lib/prepare-shortcuts";
+import {
+  type DateFormat,
+  dateFormatLabels,
+  dateFormats,
+  formatSigningDate,
+} from "@/lib/signing-date";
+import { toWellFormedText } from "@/lib/whole-characters";
+import { placeNoButton } from "@/lib/yes-no-question";
 import {
   type FieldPlacement,
   type ReplaceFieldsResponse,
@@ -68,6 +83,12 @@ import { getSignerPalette } from "./signer-palette";
 
 type PrepareFieldType = FieldPlacement["type"];
 
+/**
+ * What the sender can place: one of the field types, or a Yes/No question,
+ * which places a ready-made group of two radio buttons.
+ */
+type FieldToolId = PrepareFieldType | "yes-no";
+
 type PrepareLiveShellProps = {
   envelopeId: string;
   initialState?: "error";
@@ -79,6 +100,7 @@ type PrepareField = FieldPlacement & {
 };
 
 type LiveFieldSource = Array<{
+  dateFormat?: DateFormat;
   groupId?: string;
   height: number;
   id: string;
@@ -105,6 +127,7 @@ type PrepareShellSigner = {
 type FieldTool = {
   defaultHeight: number;
   defaultWidth: number;
+  id: FieldToolId;
   label: string;
   minHeight: number;
   minWidth: number;
@@ -132,6 +155,7 @@ type FieldEditorProps = {
   groupSize: number;
   onAddRadioButton: () => void;
   onDelete: () => void;
+  onSetDateFormat: (dateFormat: DateFormat) => void;
   onSetLabel: (label: string | undefined) => void;
   onSetOptions: (options: string[]) => void;
   onSetRequired: (required: boolean) => void;
@@ -148,6 +172,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.07,
     defaultWidth: 0.24,
+    id: "signature",
     label: "Signature",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -157,6 +182,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.055,
     defaultWidth: 0.14,
+    id: "initials",
     label: "Initials",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -165,7 +191,8 @@ const fieldTools: readonly FieldTool[] = [
   },
   {
     defaultHeight: 0.045,
-    defaultWidth: 0.12,
+    defaultWidth: 0.2,
+    id: "date",
     label: "Date",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -175,6 +202,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.045,
     defaultWidth: 0.2,
+    id: "name",
     label: "Name",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -184,6 +212,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.055,
     defaultWidth: 0.18,
+    id: "text",
     label: "Text",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -193,6 +222,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.023,
     defaultWidth: 0.03,
+    id: "checkbox",
     label: "Checkbox",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -202,6 +232,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.045,
     defaultWidth: 0.16,
+    id: "number",
     label: "Number",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -211,6 +242,7 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.045,
     defaultWidth: 0.22,
+    id: "dropdown",
     label: "Dropdown",
     minHeight: 0.0045,
     minWidth: 0.006,
@@ -220,7 +252,18 @@ const fieldTools: readonly FieldTool[] = [
   {
     defaultHeight: 0.023,
     defaultWidth: 0.03,
+    id: "radio",
     label: "Radio button",
+    minHeight: 0.0045,
+    minWidth: 0.006,
+    placeholderLabel: "Radio button",
+    type: "radio",
+  },
+  {
+    defaultHeight: 0.023,
+    defaultWidth: 0.03,
+    id: "yes-no",
+    label: "Yes/No",
     minHeight: 0.0045,
     minWidth: 0.006,
     placeholderLabel: "Radio button",
@@ -266,22 +309,26 @@ const autosaveDelayMs = 450;
 function buildLiveSigners(
   signers: PrepareEnvelopeData["signers"],
 ): PrepareShellSigner[] {
-  return signers
-    .slice()
-    .sort((left, right) => left.order - right.order)
-    .map((signer, index) => ({
-      ...getSignerPalette(index),
-      email: signer.email,
-      id: signer.id,
-      name: signer.name,
-      order: signer.order,
-    }));
+  return (
+    signers
+      // Approvers approve or reject the document and have no fields.
+      .filter((signer) => signer.role !== "approver")
+      .sort((left, right) => left.order - right.order)
+      .map((signer, index) => ({
+        ...getSignerPalette(index),
+        email: signer.email,
+        id: signer.id,
+        name: signer.name,
+        order: signer.order,
+      }))
+  );
 }
 
 function buildLiveFields(
   fields: LiveFieldSource | PrepareEnvelopeData["fields"],
 ) {
   return fields.map((field, index) => ({
+    dateFormat: field.dateFormat,
     groupId: field.groupId,
     height: field.height,
     id: field.id ?? `field-${index + 1}`,
@@ -297,29 +344,25 @@ function buildLiveFields(
   }));
 }
 
+/**
+ * The tool a placed field is shown as. The buttons of a Yes/No question are
+ * radio buttons, so "Radio button" comes first in the list.
+ */
 function getFieldTool(type: PrepareFieldType) {
   return fieldTools.find((tool) => tool.type === type) ?? fieldTools[0];
+}
+
+function getToolById(id: FieldToolId) {
+  return fieldTools.find((tool) => tool.id === id) ?? fieldTools[0];
 }
 
 function roundNormalized(value: number) {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
-function isTextEntryTarget(target: EventTarget | null) {
-  if (
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement
-  ) {
-    return true;
-  }
-
-  return target instanceof HTMLElement && target.isContentEditable;
-}
-
 function clearSelectedFieldFromViewportClick(
   event: ReactPointerEvent<HTMLElement>,
-  armedTool: PrepareFieldType | null,
+  armedTool: FieldToolId | null,
   setSelectedFieldId: Dispatch<SetStateAction<string | null>>,
 ) {
   if (armedTool) {
@@ -341,6 +384,7 @@ function clearSelectedFieldFromViewportClick(
 function buildFieldRequest(fields: readonly PrepareField[]) {
   return {
     fields: fields.map((field) => ({
+      dateFormat: field.type === "date" ? field.dateFormat : undefined,
       groupId: field.type === "radio" ? field.groupId : undefined,
       height: roundNormalized(field.height),
       id: field.id,
@@ -365,9 +409,7 @@ async function parseJsonResponse<T>(
   response: Response,
 ): Promise<{ data: T | null; error: string | null }> {
   const payload = (await response.json().catch(() => null)) as
-    | { error?: string }
-    | T
-    | null;
+    { error?: string } | T | null;
 
   if (!response.ok) {
     return {
@@ -397,7 +439,44 @@ export function PrepareLiveShell({
     return <PrepareLiveShellError envelopeId={envelopeId} />;
   }
 
+  if (buildLiveSigners(record.signers).length === 0) {
+    return <PrepareLiveShellNoSigners envelopeId={envelopeId} />;
+  }
+
   return <PrepareLiveShellContent envelopeId={envelopeId} record={record} />;
+}
+
+// Every recipient is an approver, who has no fields: there is nobody to
+// prepare the document for until a signer is added.
+function PrepareLiveShellNoSigners({ envelopeId }: { envelopeId: string }) {
+  return (
+    <CanvasShell
+      backHref={`/envelopes/${envelopeId}/signers`}
+      backLabel="Back"
+      nextDisabled
+      nextLabel="Next →"
+      stepLabel="Step 3 of 4"
+      title='"Document"'
+    >
+      <div className="flex min-h-[calc(100vh-73px)] items-center justify-center p-4 sm:p-6 lg:p-8">
+        <section className="panel w-full max-w-[520px] p-8 text-center sm:p-10">
+          <h1 className="text-2xl font-extrabold tracking-[-0.03em] text-(--fg)">
+            Add a signer first
+          </h1>
+          <p className="mt-2 text-sm leading-6 text-(--secondary)">
+            This document has only approvers, and approvers have no fields to
+            place.
+          </p>
+          <a
+            className="mt-7 inline-block text-sm font-semibold text-(--accent)"
+            href={`/envelopes/${envelopeId}/signers`}
+          >
+            Back to recipients
+          </a>
+        </section>
+      </div>
+    </CanvasShell>
+  );
 }
 
 function PrepareLiveShellError({ envelopeId }: { envelopeId: string }) {
@@ -448,12 +527,14 @@ function PrepareLiveShellContent({
     signers[0]?.id ?? "",
   );
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(null);
-  const [armedTool, setArmedTool] = useState<PrepareFieldType | null>(null);
+  const [armedTool, setArmedTool] = useState<FieldToolId | null>(null);
   const [fields, setFields] = useState<PrepareField[]>(initialFields);
   const [isMobileToolsOpen, setIsMobileToolsOpen] = useState(false);
+  const openMobileToolsRef = useRef<HTMLButtonElement>(null);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [isContinuing, setIsContinuing] = useState(false);
+  const [isLeaving, setIsLeaving] = useState(false);
   const [isFieldInteracting, setIsFieldInteracting] = useState(false);
   const [isDocumentPanning, setIsDocumentPanning] = useState(false);
   const [zoomLevel, setZoomLevel] = useState(DEFAULT_DOCUMENT_ZOOM_LEVEL);
@@ -461,10 +542,18 @@ function PrepareLiveShellContent({
     string | null
   >(null);
   const autosaveTimeoutRef = useRef<number | null>(null);
+  // The saves already asked for; the next one waits for them.
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesRef = useRef(0);
   const paperGridRef = useRef<HTMLDivElement | null>(null);
   const documentPanGestureRef = useRef<DocumentPanGesture | null>(null);
   const currentFieldsRef = useRef(fields);
   const lastSavedSignatureRef = useRef(serializeFieldRequest(initialFields));
+  // The field list's revision this editor last saw. Each save sends it, so
+  // the server refuses a save made against an older list instead of
+  // letting it overwrite a newer one (a save still on its way from a page
+  // the sender left, landing after one made when they came back).
+  const fieldsRevisionRef = useRef(record.fieldsRevision);
   const fieldCounterRef = useRef(initialFields.length);
   const persistFieldsRef = useRef<
     (nextFields: readonly PrepareField[]) => Promise<PersistFieldsResult>
@@ -474,6 +563,8 @@ function PrepareLiveShellContent({
   }));
 
   currentFieldsRef.current = fields;
+
+  const backHref = `/envelopes/${envelopeId}/signers`;
 
   const pageCount = record.pages.length;
   const pageFields = fields.filter((field) => field.page === activePage);
@@ -512,6 +603,8 @@ function PrepareLiveShellContent({
           addRadioButton(selectedField.id, setFields, setSelectedFieldId),
         onDelete: () =>
           deleteField(selectedField.id, setFields, setSelectedFieldId),
+        onSetDateFormat: (dateFormat: DateFormat) =>
+          setDateFormat(selectedField.id, dateFormat, setFields),
         onSetLabel: (label: string | undefined) =>
           updateField(selectedField.id, { label }, setFields),
         onSetOptions: (options: string[]) =>
@@ -565,12 +658,77 @@ function PrepareLiveShellContent({
   }, [envelopeId, record.pdfUrl]);
 
   useEffect(() => {
-    return () => {
+    // Leaving the page before the autosave ran would drop the last change.
+    // Send it on the way out; keepalive lets the request finish after the
+    // page has gone.
+    function flushUnsavedFields() {
       if (autosaveTimeoutRef.current) {
         window.clearTimeout(autosaveTimeoutRef.current);
+        autosaveTimeoutRef.current = null;
       }
+
+      const unsaved = currentFieldsRef.current;
+
+      // A save still on its way may hold an edit since undone, back to the
+      // saved list: then the list on screen is sent after it, so it lands
+      // last.
+      if (
+        serializeFieldRequest(unsaved) === lastSavedSignatureRef.current &&
+        pendingSavesRef.current === 0
+      ) {
+        return;
+      }
+
+      const signature = serializeFieldRequest(unsaved);
+
+      // After any save still on its way, so this one lands last, and in the
+      // chain itself: a page the browser keeps and later shows again (Back
+      // after leaving) picks up the revision this save made before it
+      // saves again, instead of having its next save refused.
+      saveChainRef.current = saveChainRef.current.then(async () => {
+        try {
+          const response = await fetch(`/api/envelopes/${envelopeId}/fields`, {
+            body: JSON.stringify({
+              ...buildFieldRequest(unsaved),
+              expectedRevision: fieldsRevisionRef.current,
+            }),
+            headers: { "content-type": "application/json" },
+            keepalive: true,
+            method: "PUT",
+          });
+
+          if (!response.ok) {
+            return;
+          }
+
+          const saved = (await response.json()) as ReplaceFieldsResponse;
+
+          fieldsRevisionRef.current = saved.fieldsRevision;
+          lastSavedSignatureRef.current = signature;
+
+          // A page shown again from the browser's cache may have been
+          // changed while this save was on its way, even back to the list
+          // saved before it, which autosave would have skipped. Save what
+          // is on screen so the server does not keep this older list.
+          if (serializeFieldRequest(currentFieldsRef.current) !== signature) {
+            void persistFieldsRef.current(currentFieldsRef.current);
+          }
+        } catch {
+          // The page has gone, or the save did not arrive: nothing to do.
+        }
+      });
+    }
+
+    // A full page exit (closing the tab, reloading, typing an address)
+    // never unmounts the editor, so it is caught here.
+    window.addEventListener("pagehide", flushUnsavedFields);
+
+    return () => {
+      window.removeEventListener("pagehide", flushUnsavedFields);
+      // A link inside the app (the header, say) unmounts it instead.
+      flushUnsavedFields();
     };
-  }, []);
+  }, [envelopeId]);
 
   useEffect(() => {
     if (!selectedFieldId) {
@@ -580,19 +738,20 @@ function PrepareLiveShellContent({
     const fieldId = selectedFieldId;
 
     function handleDeleteFieldKeydown(event: KeyboardEvent) {
-      if (event.defaultPrevented || isFieldInteracting) {
-        return;
-      }
-
-      if (event.key !== "Backspace" && event.key !== "Delete") {
-        return;
-      }
-
-      if (event.altKey || event.ctrlKey || event.metaKey) {
-        return;
-      }
-
-      if (isTextEntryTarget(event.target)) {
+      if (
+        !shouldDeleteSelectedFieldOnKeydown({
+          activeElement: document.activeElement,
+          altKey: event.altKey,
+          ctrlKey: event.ctrlKey,
+          defaultPrevented: event.defaultPrevented,
+          isComposing: event.isComposing,
+          isDialogOpen: isMobileToolsOpen,
+          isFieldInteracting,
+          key: event.key,
+          metaKey: event.metaKey,
+          target: event.target,
+        })
+      ) {
         return;
       }
 
@@ -605,7 +764,7 @@ function PrepareLiveShellContent({
     return () => {
       window.removeEventListener("keydown", handleDeleteFieldKeydown);
     };
-  }, [isFieldInteracting, selectedFieldId]);
+  }, [isFieldInteracting, isMobileToolsOpen, selectedFieldId]);
 
   useEffect(() => {
     if (zoomLevel > DEFAULT_DOCUMENT_ZOOM_LEVEL) {
@@ -616,14 +775,39 @@ function PrepareLiveShellContent({
     documentPanGestureRef.current = null;
   }, [zoomLevel]);
 
-  async function persistFields(nextFields: readonly PrepareField[]) {
+  // Each save replaces the whole list, so saves go one at a time, in the
+  // order they were asked for. Otherwise an older autosave still on its
+  // way could land after a newer save (Back, Next) and undo it.
+  function persistFields(
+    nextFields: readonly PrepareField[],
+  ): Promise<PersistFieldsResult> {
+    const run = saveChainRef.current.then(() => sendFields(nextFields));
+
+    pendingSavesRef.current += 1;
+    saveChainRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    void saveChainRef.current.then(() => {
+      pendingSavesRef.current -= 1;
+    });
+
+    return run;
+  }
+
+  async function sendFields(
+    nextFields: readonly PrepareField[],
+  ): Promise<PersistFieldsResult> {
     const requestedSignature = serializeFieldRequest(nextFields);
 
     setSaveError(null);
     setSaveState("saving");
 
     const response = await fetch(`/api/envelopes/${envelopeId}/fields`, {
-      body: JSON.stringify(buildFieldRequest(nextFields)),
+      body: JSON.stringify({
+        ...buildFieldRequest(nextFields),
+        expectedRevision: fieldsRevisionRef.current,
+      }),
       headers: {
         "content-type": "application/json",
       },
@@ -640,9 +824,23 @@ function PrepareLiveShellContent({
       };
     }
 
+    // Saved, so the next save is made against this list.
+    if (payload.data) {
+      fieldsRevisionRef.current = payload.data.fieldsRevision;
+    }
+
     if (
       serializeFieldRequest(currentFieldsRef.current) !== requestedSignature
     ) {
+      // The sender changed the fields while this save was on its way, maybe
+      // back to the last saved list, which autosave skips. Save what's on
+      // screen now so the server doesn't keep this in-between list.
+      lastSavedSignatureRef.current = requestedSignature;
+
+      if (!autosaveTimeoutRef.current) {
+        void persistFields(currentFieldsRef.current);
+      }
+
       return {
         ok: false,
         redirectPath: payload.data?.redirectPath ?? null,
@@ -670,6 +868,11 @@ function PrepareLiveShellContent({
     const nextSignature = serializeFieldRequest(fields);
 
     if (nextSignature === lastSavedSignatureRef.current) {
+      // An edit undone before its autosave ran leaves nothing to save.
+      if (pendingSavesRef.current === 0) {
+        setSaveState((state) => (state === "saving" ? "saved" : state));
+      }
+
       return;
     }
 
@@ -707,7 +910,18 @@ function PrepareLiveShellContent({
       const currentSignature = serializeFieldRequest(fields);
       let redirectPath = `/envelopes/${envelopeId}/review`;
 
-      if (currentSignature !== lastSavedSignatureRef.current) {
+      // Also when the fields match the saved list but a save is still on
+      // its way: it may carry an edit the sender has since undone, so the
+      // list on screen is saved after it, before leaving.
+      if (
+        currentSignature !== lastSavedSignatureRef.current ||
+        pendingSavesRef.current > 0
+      ) {
+        if (autosaveTimeoutRef.current) {
+          window.clearTimeout(autosaveTimeoutRef.current);
+          autosaveTimeoutRef.current = null;
+        }
+
         const saveResult = await persistFields(fields);
 
         if (!saveResult.ok) {
@@ -720,6 +934,57 @@ function PrepareLiveShellContent({
       window.location.assign(redirectPath);
     } finally {
       setIsContinuing(false);
+    }
+  }
+
+  // Back saves a change the autosave has not sent yet, then goes. If the
+  // save fails, the sender stays here with the error, so nothing they can
+  // see on the page is lost.
+  async function handleBack(event: MouseEvent<HTMLAnchorElement>) {
+    // A click that opens Back in a new tab or window leaves this page open,
+    // and its autosave still runs, so the browser handles it as usual.
+    if (
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+
+    if (
+      serializeFieldRequest(currentFieldsRef.current) ===
+        lastSavedSignatureRef.current &&
+      pendingSavesRef.current === 0
+    ) {
+      return;
+    }
+
+    event.preventDefault();
+
+    if (isLeaving) {
+      return;
+    }
+
+    setIsLeaving(true);
+
+    if (autosaveTimeoutRef.current) {
+      window.clearTimeout(autosaveTimeoutRef.current);
+      autosaveTimeoutRef.current = null;
+    }
+
+    try {
+      const saveResult = await persistFields(currentFieldsRef.current);
+
+      if (saveResult.ok) {
+        window.location.assign(backHref);
+      }
+    } catch {
+      setSaveError("Your changes could not be saved. Try again.");
+      setSaveState("error");
+    } finally {
+      setIsLeaving(false);
     }
   }
 
@@ -758,11 +1023,12 @@ function PrepareLiveShellContent({
 
   return (
     <CanvasShell
-      backHref={`/envelopes/${envelopeId}/signers`}
+      backHref={backHref}
       backLabel="Back"
       nextDisabled={!canContinue}
       nextLabel="Next →"
       nextLoading={isContinuing}
+      onBack={(event) => void handleBack(event)}
       onNext={handleContinue}
       stepLabel="Step 3 of 4"
       title={`"${record.title}"`}
@@ -775,11 +1041,11 @@ function PrepareLiveShellContent({
               <div className="grid gap-2">
                 {fieldTools.map((tool) => (
                   <FieldToolButton
-                    isActive={armedTool === tool.type}
-                    key={tool.type}
+                    isActive={armedTool === tool.id}
+                    key={tool.id}
                     onSelect={() =>
                       handleToolSelect(
-                        tool.type,
+                        tool.id,
                         setArmedTool,
                         setSelectedFieldId,
                         setIsMobileToolsOpen,
@@ -831,16 +1097,12 @@ function PrepareLiveShellContent({
                 <DocumentZoomControls
                   onDecrease={() =>
                     setZoomLevel((currentZoom) =>
-                      clampDocumentZoomLevel(
-                        currentZoom - DOCUMENT_ZOOM_STEP,
-                      ),
+                      clampDocumentZoomLevel(currentZoom - DOCUMENT_ZOOM_STEP),
                     )
                   }
                   onIncrease={() =>
                     setZoomLevel((currentZoom) =>
-                      clampDocumentZoomLevel(
-                        currentZoom + DOCUMENT_ZOOM_STEP,
-                      ),
+                      clampDocumentZoomLevel(currentZoom + DOCUMENT_ZOOM_STEP),
                     )
                   }
                   onReset={() => setZoomLevel(DEFAULT_DOCUMENT_ZOOM_LEVEL)}
@@ -893,7 +1155,9 @@ function PrepareLiveShellContent({
 
               <div className="flex justify-center lg:justify-end">
                 <SaveStatusIndicator
-                  onRetrySave={() => void persistFields(currentFieldsRef.current)}
+                  onRetrySave={() =>
+                    void persistFields(currentFieldsRef.current)
+                  }
                   saveError={saveError}
                   saveState={saveState}
                 />
@@ -923,6 +1187,7 @@ function PrepareLiveShellContent({
               <Button
                 className="min-h-12"
                 onClick={() => setIsMobileToolsOpen(true)}
+                ref={openMobileToolsRef}
                 type="button"
                 variant="secondary"
               >
@@ -984,7 +1249,7 @@ function PrepareLiveShellContent({
 
                     {armedTool ? (
                       <button
-                        aria-label={`Place ${getFieldTool(armedTool).label} on page ${activePage}`}
+                        aria-label={`Place ${getToolById(armedTool).label} on page ${activePage}`}
                         className="absolute inset-0 z-10 cursor-copy bg-transparent"
                         onClick={(event) =>
                           placeField(
@@ -1001,7 +1266,7 @@ function PrepareLiveShellContent({
                         type="button"
                       >
                         <span className="sr-only">
-                          Place {getFieldTool(armedTool).label} on the document
+                          Place {getToolById(armedTool).label} on the document
                           page
                         </span>
                       </button>
@@ -1035,7 +1300,9 @@ function PrepareLiveShellContent({
                           label={
                             field.type === "radio" && field.label
                               ? `Radio button: ${field.label}`
-                              : getFieldTool(field.type).placeholderLabel
+                              : field.type === "date" && field.dateFormat
+                                ? dateFormatLabels[field.dateFormat]
+                                : getFieldTool(field.type).placeholderLabel
                           }
                           onInteractionChange={setIsFieldInteracting}
                           onMove={(deltaX, deltaY) =>
@@ -1068,7 +1335,7 @@ function PrepareLiveShellContent({
                         <p className="mt-1 text-sm text-(--secondary)">
                           Click the page to place{" "}
                           <span className="font-semibold text-(--fg)">
-                            {getFieldTool(armedTool).label}
+                            {getToolById(armedTool).label}
                           </span>{" "}
                           for{" "}
                           <span className="font-semibold text-(--fg)">
@@ -1135,56 +1402,25 @@ function PrepareLiveShellContent({
       </div>
 
       {isMobileToolsOpen ? (
-        <div className="fixed inset-0 z-40 lg:hidden">
-          <button
-            aria-label="Close field tools"
-            className="absolute inset-0 bg-[rgba(28,29,43,0.32)]"
-            onClick={() => setIsMobileToolsOpen(false)}
-            type="button"
-          />
-          <div
-            aria-label="Field tools"
-            className="absolute inset-x-0 bottom-0 rounded-t-[1.75rem] bg-white px-4 py-5 shadow-[0_-24px_60px_rgba(28,29,43,0.18)]"
-            role="dialog"
-          >
-            <div className="mx-auto mb-4 h-1.5 w-12 rounded-full bg-(--surface-strong)" />
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <p className="section-eyebrow">Fields</p>
-                <button
-                  className="text-sm font-bold text-(--accent-ink)"
-                  onClick={() => setIsMobileToolsOpen(false)}
-                  type="button"
-                >
-                  Done
-                </button>
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {fieldTools.map((tool) => (
-                  <FieldToolButton
-                    isActive={armedTool === tool.type}
-                    key={`mobile-${tool.type}`}
-                    onSelect={() =>
-                      handleToolSelect(
-                        tool.type,
-                        setArmedTool,
-                        setSelectedFieldId,
-                        setIsMobileToolsOpen,
-                      )
-                    }
-                    tool={tool}
-                  />
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <MobileFieldToolsSheet
+          armedTool={armedTool}
+          onClose={() => setIsMobileToolsOpen(false)}
+          onSelectTool={(tool) =>
+            handleToolSelect(
+              tool,
+              setArmedTool,
+              setSelectedFieldId,
+              setIsMobileToolsOpen,
+            )
+          }
+          returnFocusRef={openMobileToolsRef}
+        />
       ) : null}
     </CanvasShell>
   );
 }
 
-const fieldToolIcons: Record<PrepareFieldType, LucideIcon> = {
+const fieldToolIcons: Record<FieldToolId, LucideIcon> = {
   checkbox: SquareCheckIcon,
   date: CalendarIcon,
   dropdown: SquareChevronDownIcon,
@@ -1194,10 +1430,147 @@ const fieldToolIcons: Record<PrepareFieldType, LucideIcon> = {
   radio: CircleDotIcon,
   signature: SignatureIcon,
   text: TypeIcon,
+  "yes-no": MessageCircleQuestionMarkIcon,
 };
 
+type MobileFieldToolsSheetProps = {
+  armedTool: FieldToolId | null;
+  onClose: () => void;
+  onSelectTool: (tool: FieldToolId) => void;
+  returnFocusRef: RefObject<HTMLButtonElement | null>;
+};
+
+/**
+ * The phone-sized list of field tools, shown over the editor. It is a modal
+ * dialog: focus moves into it when it opens, stays inside it while it is
+ * open, and goes back to "Open field tools" when it closes. Escape closes it
+ * like Done does, leaving the chosen tool as it was. It is never taller than
+ * the screen: Done stays at the top and the tools scroll beneath it.
+ */
+function MobileFieldToolsSheet({
+  armedTool,
+  onClose,
+  onSelectTool,
+  returnFocusRef,
+}: MobileFieldToolsSheetProps) {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const doneRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+
+  useEffect(() => {
+    const returnFocusTo = returnFocusRef.current;
+
+    doneRef.current?.focus();
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key !== "Tab" || !sheetRef.current) {
+        return;
+      }
+
+      const focusable = Array.from(
+        sheetRef.current.querySelectorAll<HTMLElement>(
+          "button:not([disabled])",
+        ),
+      );
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+
+      if (!first || !last) {
+        return;
+      }
+
+      const active = document.activeElement;
+      const isInside = sheetRef.current.contains(active);
+
+      if (event.shiftKey && (active === first || !isInside)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !isInside)) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    // The sheet is hidden (lg:hidden) on the desktop layout but would stay
+    // mounted, its listener still catching Tab and Escape. So it closes when
+    // the window grows to that layout.
+    const desktopLayout = window.matchMedia("(min-width: 64rem)");
+
+    function handleLayoutChange(event: MediaQueryListEvent) {
+      if (event.matches) {
+        onCloseRef.current();
+      }
+    }
+
+    document.addEventListener("keydown", handleKeyDown);
+    desktopLayout.addEventListener("change", handleLayoutChange);
+
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      desktopLayout.removeEventListener("change", handleLayoutChange);
+      returnFocusTo?.focus();
+    };
+  }, [returnFocusRef]);
+
+  return (
+    <div className="fixed inset-0 z-40 lg:hidden">
+      <button
+        aria-label="Close field tools"
+        className="absolute inset-0 bg-[rgba(28,29,43,0.32)]"
+        onClick={onClose}
+        tabIndex={-1}
+        type="button"
+      />
+      <div
+        aria-label="Field tools"
+        aria-modal="true"
+        className="absolute inset-x-0 bottom-0 flex max-h-[calc(100dvh-1rem)] flex-col rounded-t-[1.75rem] bg-white pt-5 shadow-[0_-24px_60px_rgba(28,29,43,0.18)]"
+        ref={sheetRef}
+        role="dialog"
+      >
+        <div className="shrink-0 px-4 pb-4">
+          <div className="mx-auto mb-4 h-1.5 w-12 rounded-full bg-(--surface-strong)" />
+          <div className="flex items-center justify-between">
+            <p className="section-eyebrow">Fields</p>
+            <button
+              className="min-h-11 px-2 text-sm font-bold text-(--accent-ink)"
+              onClick={onClose}
+              ref={doneRef}
+              type="button"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+          <div className="grid gap-2 sm:grid-cols-2">
+            {fieldTools.map((tool) => (
+              <FieldToolButton
+                isActive={armedTool === tool.id}
+                key={`mobile-${tool.id}`}
+                onSelect={() => onSelectTool(tool.id)}
+                tool={tool}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function FieldToolButton({ isActive, onSelect, tool }: FieldToolButtonProps) {
-  const Icon = fieldToolIcons[tool.type];
+  const Icon = fieldToolIcons[tool.id];
 
   return (
     <button
@@ -1257,13 +1630,12 @@ function SignerCard({
             color: signer.color,
           }}
         >
-          {signer.name
-            .split(" ")
-            .map((part) => part[0])
-            .join("")}
+          {getInitials(signer.name, { max: 4 })}
         </span>
         <div className="min-w-0">
-          <p className="truncate text-sm font-bold text-(--fg)">{signer.name}</p>
+          <p className="truncate text-sm font-bold text-(--fg)">
+            {signer.name}
+          </p>
           <p className="mt-0.5 text-xs text-(--secondary)">
             {fieldCount} field{fieldCount === 1 ? "" : "s"} placed
           </p>
@@ -1284,15 +1656,17 @@ function EmptyFieldInspector({
   armedTool,
   selectedSigner,
 }: {
-  armedTool: PrepareFieldType | null;
+  armedTool: FieldToolId | null;
   selectedSigner: PrepareShellSigner;
 }) {
-  const activeTool = armedTool ? getFieldTool(armedTool) : null;
+  const activeTool = armedTool ? getToolById(armedTool) : null;
 
   return (
     <div className="well px-4 py-4">
       <p className="text-sm font-bold text-(--fg)">
-        {activeTool ? `${activeTool.label} ready to place` : "No field selected"}
+        {activeTool
+          ? `${activeTool.label} ready to place`
+          : "No field selected"}
       </p>
       <p className="mt-1.5 text-sm leading-6 text-(--secondary)">
         {activeTool
@@ -1307,10 +1681,10 @@ function SelectedSignerPanel({
   armedTool,
   selectedSigner,
 }: {
-  armedTool: PrepareFieldType | null;
+  armedTool: FieldToolId | null;
   selectedSigner: PrepareShellSigner;
 }) {
-  const activeTool = armedTool ? getFieldTool(armedTool) : null;
+  const activeTool = armedTool ? getToolById(armedTool) : null;
 
   return (
     <section className="panel space-y-3 rounded-[1.25rem] p-4">
@@ -1323,10 +1697,7 @@ function SelectedSignerPanel({
             color: selectedSigner.color,
           }}
         >
-          {selectedSigner.name
-            .split(" ")
-            .map((part) => part[0])
-            .join("")}
+          {getInitials(selectedSigner.name, { max: 4 })}
         </span>
         <div className="min-w-0">
           <p className="truncate text-sm font-bold text-(--fg)">
@@ -1420,6 +1791,7 @@ function FieldEditor({
   groupSize,
   onAddRadioButton,
   onDelete,
+  onSetDateFormat,
   onSetLabel,
   onSetOptions,
   onSetRequired,
@@ -1541,7 +1913,9 @@ function FieldEditor({
               maxLength={MAX_FIELD_OPTION_LENGTH}
               onChange={(event) => {
                 setLabelDraft(event.target.value);
-                onSetLabel(event.target.value.trim() || undefined);
+                onSetLabel(
+                  toWellFormedText(event.target.value).trim() || undefined,
+                );
               }}
               placeholder="Yes"
               value={shownLabel}
@@ -1566,6 +1940,35 @@ function FieldEditor({
             >
               + Add a button to this group
             </button>
+          </div>
+        ) : null}
+
+        {field.type === "date" ? (
+          <div>
+            <p className="px-1 text-[0.8125rem] font-semibold text-(--secondary)">
+              Stamps
+            </p>
+            <div className="segmented mt-2 flex w-full">
+              {dateFormats.map((format) => (
+                <button
+                  aria-pressed={(field.dateFormat ?? "date") === format}
+                  className="segmented-item flex-auto px-2.5 whitespace-nowrap"
+                  key={format}
+                  onClick={() => onSetDateFormat(format)}
+                  type="button"
+                >
+                  {dateFormatLabels[format]}
+                </button>
+              ))}
+            </div>
+            <p className="mt-1.5 px-1 text-xs leading-5 text-(--tertiary)">
+              Filled in when the signer signs, in their time zone. For example:{" "}
+              {formatSigningDate(
+                Date.UTC(2026, 10, 19, 14, 30),
+                0,
+                field.dateFormat,
+              )}
+            </p>
           </div>
         ) : null}
 
@@ -1613,8 +2016,8 @@ function FieldEditor({
 }
 
 function handleToolSelect(
-  tool: PrepareFieldType,
-  setArmedTool: Dispatch<SetStateAction<PrepareFieldType | null>>,
+  tool: FieldToolId,
+  setArmedTool: Dispatch<SetStateAction<FieldToolId | null>>,
   setSelectedFieldId: Dispatch<SetStateAction<string | null>>,
   setIsMobileToolsOpen: Dispatch<SetStateAction<boolean>>,
 ) {
@@ -1626,15 +2029,15 @@ function handleToolSelect(
 function placeField(
   event: MouseEvent<HTMLButtonElement>,
   activePage: number,
-  armedTool: PrepareFieldType,
+  armedTool: FieldToolId,
   fieldCounterRef: MutableRefObject<number>,
   selectedSignerId: string,
-  setArmedTool: Dispatch<SetStateAction<PrepareFieldType | null>>,
+  setArmedTool: Dispatch<SetStateAction<FieldToolId | null>>,
   setFields: Dispatch<SetStateAction<PrepareField[]>>,
   setSelectedFieldId: Dispatch<SetStateAction<string | null>>,
 ) {
   const pageRect = event.currentTarget.getBoundingClientRect();
-  const tool = getFieldTool(armedTool);
+  const tool = getToolById(armedTool);
   const nextRect = placeFieldAtViewportPoint({
     clientX: event.clientX - pageRect.left,
     clientY: event.clientY - pageRect.top,
@@ -1667,9 +2070,41 @@ function placeField(
     type: tool.type,
   };
 
-  setFields((currentFields) => [...currentFields, nextField]);
+  const placed =
+    tool.id === "yes-no"
+      ? buildYesNoQuestion(nextField, fieldCounterRef)
+      : [nextField];
+
+  releaseStaleFocusForCanvas(document.activeElement);
+  setFields((currentFields) => [...currentFields, ...placed]);
   setSelectedFieldId(nextField.id);
   setArmedTool(null);
+}
+
+/**
+ * A Yes/No question: two radio buttons in one group, "Yes" where the sender
+ * clicked and "No" beside it (or below or above it near the page's edge).
+ * It is required, so the signer must pick exactly one.
+ */
+function buildYesNoQuestion(
+  yes: PrepareField,
+  fieldCounterRef: MutableRefObject<number>,
+): PrepareField[] {
+  fieldCounterRef.current += 1;
+
+  return [
+    { ...yes, label: "Yes", required: true },
+    {
+      ...yes,
+      ...placeNoButton(yes),
+      id:
+        typeof window !== "undefined" && "crypto" in window
+          ? window.crypto.randomUUID()
+          : `field-${fieldCounterRef.current}`,
+      label: "No",
+      required: true,
+    },
+  ];
 }
 
 function reassignField(
@@ -1696,6 +2131,35 @@ function updateField(
     currentFields.map((field) =>
       field.id === fieldId ? { ...field, ...patch } : field,
     ),
+  );
+}
+
+// A date with the time is long, so its box is widened to fit it.
+const DATE_TIME_MIN_WIDTH = 0.34;
+
+function setDateFormat(
+  fieldId: string,
+  dateFormat: DateFormat,
+  setFields: Dispatch<SetStateAction<PrepareField[]>>,
+) {
+  setFields((currentFields) =>
+    currentFields.map((field) => {
+      if (field.id !== fieldId || field.type !== "date") {
+        return field;
+      }
+
+      const width =
+        dateFormat === "date_time"
+          ? Math.min(1, Math.max(field.width, DATE_TIME_MIN_WIDTH))
+          : field.width;
+
+      return {
+        ...field,
+        dateFormat: dateFormat === "date" ? undefined : dateFormat,
+        width,
+        x: Math.min(field.x, 1 - width),
+      };
+    }),
   );
 }
 
@@ -1808,20 +2272,18 @@ function setFieldRequired(
   required: boolean,
   setFields: Dispatch<SetStateAction<PrepareField[]>>,
 ) {
-  setFields((currentFields) =>
-    {
-      const target = currentFields.find((field) => field.id === fieldId);
+  setFields((currentFields) => {
+    const target = currentFields.find((field) => field.id === fieldId);
 
-      if (!target || !canBeOptional(target.type)) {
-        return currentFields;
-      }
+    if (!target || !canBeOptional(target.type)) {
+      return currentFields;
+    }
 
-      // A radio group is required or optional as a whole.
-      return currentFields.map((field) =>
-        isSameChoice(target, field) ? { ...field, required } : field,
-      );
-    },
-  );
+    // A radio group is required or optional as a whole.
+    return currentFields.map((field) =>
+      isSameChoice(target, field) ? { ...field, required } : field,
+    );
+  });
 }
 
 function deleteField(
@@ -1840,7 +2302,7 @@ function changePage(
   pageCount: number,
   setActivePage: Dispatch<SetStateAction<number>>,
   setSelectedFieldId: Dispatch<SetStateAction<string | null>>,
-  setArmedTool: Dispatch<SetStateAction<PrepareFieldType | null>>,
+  setArmedTool: Dispatch<SetStateAction<FieldToolId | null>>,
 ) {
   setActivePage(clamp(nextPage, 1, pageCount));
   setSelectedFieldId(null);
